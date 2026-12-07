@@ -11,7 +11,11 @@ import unittest
 from unittest.mock import patch
 
 from ctxforge import indexer
-from ctxforge.indexer import RepoIndexer, extract_git_cochange
+from ctxforge.indexer import (
+    RepoIndexer,
+    _is_test_or_entrypoint_bridge,
+    extract_git_cochange,
+)
 from ctxforge.models import ProjectMeta
 from ctxforge.storage import ContextStore
 
@@ -485,6 +489,79 @@ Details about immutable cards.
         neighbors = indexer_inst.get_neighbors(["app/auth.py"], hops=1)
         by_path = {path: reason for path, _, reason in neighbors}
         self.assertEqual(by_path.get("web/client.ts"), "git_cochange")
+
+    def test_test_bridges_and_directional_transitivity_prevent_sibling_leak(self) -> None:
+        self.assertTrue(_is_test_or_entrypoint_bridge("tests/test_all.py"))
+        self.assertTrue(_is_test_or_entrypoint_bridge("test/unit/auth_helper.py"))
+        self.assertTrue(_is_test_or_entrypoint_bridge("app/test_auth.py"))
+        self.assertTrue(_is_test_or_entrypoint_bridge("app/auth_test.py"))
+        self.assertTrue(_is_test_or_entrypoint_bridge("web/client.test.ts"))
+        self.assertTrue(_is_test_or_entrypoint_bridge("web/client.spec.tsx"))
+        self.assertFalse(_is_test_or_entrypoint_bridge("app/auth.py"))
+        self.assertFalse(_is_test_or_entrypoint_bridge("app/contest.py"))
+        self.assertFalse(_is_test_or_entrypoint_bridge("app/testing_helpers.py"))
+
+        _write_text(
+            self.root / "app" / "billing.py",
+            '''"""Unrelated billing module."""
+
+
+def compute_total(cents: int) -> int:
+    """Return total cents."""
+    return cents
+''',
+        )
+        _write_text(
+            self.root / "tests" / "test_all.py",
+            '''"""Integration test importing unrelated modules."""
+
+from app.auth import AuthService
+from app.billing import compute_total
+''',
+        )
+        _write_text(
+            self.root / "app" / "aggregator.py",
+            '''"""Aggregator module importing both auth and billing."""
+
+from app.auth import AuthService
+from app.billing import compute_total
+''',
+        )
+        _write_text(
+            self.root / "app" / "entrypoint.py",
+            '''"""Top-level entrypoint calling aggregator."""
+
+from app.aggregator import AuthService
+''',
+        )
+
+        indexer_inst = RepoIndexer(self.root, store=self.store)
+        indexer_inst.build_or_update()
+
+        auth_2hop = indexer_inst.get_neighbors(["app/auth.py"], hops=2)
+        by_path = {path: reason for path, _, reason in auth_2hop}
+
+        # Direct test & caller are included as imported_by
+        self.assertEqual(by_path.get("tests/test_all.py"), "imported_by")
+        self.assertEqual(by_path.get("app/aggregator.py"), "imported_by")
+        self.assertEqual(by_path.get("app/api.py"), "imported_by")
+        # Upstream imported_by -> imported_by continues to app/entrypoint.py
+        self.assertEqual(by_path.get("app/entrypoint.py"), "imported_by")
+        # Direct imports still included
+        self.assertEqual(by_path.get("app/db.py"), "imports")
+        self.assertEqual(by_path.get("app/utils.py"), "imports")
+        # Neither tests/test_all.py nor app/aggregator.py may jump via imported_by -> imports to app/billing.py
+        self.assertNotIn("app/billing.py", by_path)
+        self.assertTrue(
+            set(by_path.values()).issubset({"imports", "imported_by", "git_cochange"})
+        )
+
+        # Forward chain app/api.py -> app/auth.py -> app/db.py still works as before
+        api_2hop = indexer_inst.get_neighbors(["app/api.py"], hops=2)
+        self.assertEqual(
+            {path for path, _, _ in api_2hop},
+            {"app/auth.py", "app/db.py", "app/utils.py"},
+        )
 
 if __name__ == "__main__":
     unittest.main()

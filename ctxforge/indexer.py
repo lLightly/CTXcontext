@@ -1786,9 +1786,11 @@ def extract_git_cochange(
         return {}
 
     root_path = Path(root).resolve()
+    git_env = dict(os.environ)
     try:
         probe = subprocess.run(
             ["git", "-C", str(root_path), "rev-parse", "--is-inside-work-tree"],
+            env=git_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1811,6 +1813,7 @@ def extract_git_cochange(
                 "--name-only",
                 "--pretty=format:__CTX_COMMIT__%H",
             ],
+            env=git_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1867,6 +1870,29 @@ def extract_git_cochange(
 # ----------------------------------------------------------------------
 # Public RepoIndexer
 # ----------------------------------------------------------------------
+
+
+def _is_test_or_entrypoint_bridge(rel_path: str) -> bool:
+    """Return True for test files that must not bridge unrelated modules across hops."""
+    norm = rel_path.replace("\\", "/").strip().lower()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm:
+        return False
+
+    parts = [part for part in norm.split("/") if part]
+    dir_parts = parts[:-1]
+    filename = parts[-1]
+
+    if any(seg in ("tests", "test", "__tests__") for seg in dir_parts):
+        return True
+    if filename.startswith("test_") and filename.endswith((".py", ".pyi")):
+        return True
+    if filename.endswith(("_test.py", "_test.pyi", "_test.go", "_test.rs")):
+        return True
+    if ".test." in filename or ".spec." in filename:
+        return True
+    return False
 
 
 class RepoIndexer:
@@ -2088,29 +2114,40 @@ class RepoIndexer:
 
         seed_set = set(normalized_seeds)
         reason_priority = {"imports": 3, "imported_by": 2, "git_cochange": 1}
+        all_directions = frozenset({"imports", "imported_by", "git_cochange"})
+        next_directions_by_reason: dict[str, frozenset[str]] = {
+            "imports": frozenset({"imports", "git_cochange"}),
+            "imported_by": frozenset({"imported_by", "git_cochange"}),
+            "git_cochange": frozenset({"git_cochange"}),
+        }
 
         scores: dict[str, float] = {}
         best_contrib: dict[str, tuple[float, int, str]] = {}
 
         visited: set[str] = set(seed_set)
-        frontier: list[str] = list(dict.fromkeys(normalized_seeds))
+        frontier: list[tuple[str, frozenset[str]]] = [
+            (seed, all_directions) for seed in dict.fromkeys(normalized_seeds)
+        ]
 
         for hop in range(1, hops + 1):
             decay = 0.5 ** (hop - 1)
-            next_frontier: list[str] = []
+            next_frontier_dirs: dict[str, set[str]] = {}
 
-            for node in frontier:
+            for node, allowed_dirs in frontier:
                 candidates: list[tuple[str, float, str]] = []
 
-                for target in index.import_graph.get(node, []):
-                    candidates.append((target, 1.0 * decay, "imports"))
+                if "imports" in allowed_dirs:
+                    for target in index.import_graph.get(node, []):
+                        candidates.append((target, 1.0 * decay, "imports"))
 
-                for caller in index.reverse_graph.get(node, []):
-                    candidates.append((caller, 0.85 * decay, "imported_by"))
+                if "imported_by" in allowed_dirs:
+                    for caller in index.reverse_graph.get(node, []):
+                        candidates.append((caller, 0.85 * decay, "imported_by"))
 
-                for peer, commit_count in index.cochange_graph.get(node, {}).items():
-                    weight = min(0.95, 0.35 + 0.12 * commit_count) * decay
-                    candidates.append((peer, weight, "git_cochange"))
+                if "git_cochange" in allowed_dirs:
+                    for peer, commit_count in index.cochange_graph.get(node, {}).items():
+                        weight = min(0.95, 0.35 + 0.12 * commit_count) * decay
+                        candidates.append((peer, weight, "git_cochange"))
 
                 for target, edge_score, reason in candidates:
                     if target in seed_set or target not in index.files:
@@ -2126,13 +2163,17 @@ class RepoIndexer:
                     if prev is None or (rank_key[0], rank_key[1]) > (prev[0], prev[1]):
                         best_contrib[target] = rank_key
 
-                    if target not in visited:
-                        visited.add(target)
-                        next_frontier.append(target)
+                    if target not in visited and not _is_test_or_entrypoint_bridge(target):
+                        next_frontier_dirs.setdefault(target, set()).update(
+                            next_directions_by_reason[reason]
+                        )
 
-            if not next_frontier:
+            if not next_frontier_dirs:
                 break
-            frontier = next_frontier
+            visited.update(next_frontier_dirs.keys())
+            frontier = [
+                (node, frozenset(dirs)) for node, dirs in next_frontier_dirs.items()
+            ]
 
         neighbors = [
             (rel_path, round(score, 4), best_contrib[rel_path][2])

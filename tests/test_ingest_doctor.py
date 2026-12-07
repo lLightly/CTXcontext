@@ -478,6 +478,90 @@ class Database:
             any(i.kind is IssueKind.DUPLICATE_CARD for i in bloat_report.issues)
         )
 
+    def test_extract_fenced_delta_without_tags_and_skip_duplicate_subtask_and_warn_immutable(
+        self,
+    ) -> None:
+        response_without_tags = """Here is the requested Python helper:
+```python
+def build_payload():
+    return { "x": 1 }
+```
+
+#### JSON Delta:
+```json
+{
+  "task_id": "TASK-001",
+  "task_status": "done",
+  "decisions_added": [
+    {
+      "kind": "INV",
+      "title": "Enforce strict HMAC secret length",
+      "statement": "Require >= 32 bytes for signing keys.",
+      "rationale": "Prevents weak key brute force.",
+      "immutable": true,
+      "anchors": ["app/auth.py:AuthService"]
+    }
+  ],
+  "new_subtasks": [
+    {
+      "title": "  implement   LOGIN ",
+      "description": "Duplicate of current task"
+    },
+    {
+      "title": "Add token revocation list",
+      "description": "Support revoking active tokens.",
+      "anchors": ["app/auth.py"]
+    }
+  ],
+  "next_anchor": "Implement token revocation",
+}
+```
+
+```
+{"x": 1}
+```
+"""
+        parsed = extract_tagged_json(response_without_tags, tag="ctx_delta")
+        self.assertEqual(parsed["task_id"], "TASK-001")
+        self.assertEqual(parsed["task_status"], "done")
+
+        self.store.add_task(
+            TaskNode(
+                id="TASK-001",
+                title="Implement login",
+                description="Create AuthService.login",
+                status=TaskStatus.IN_PROGRESS,
+            )
+        )
+        index = self.indexer.build_or_update()
+        ingestor = DeltaIngestor(self.store)
+        plan = ingestor.build_delta_plan(response_without_tags, index=index)
+
+        # Immutable card creation emits explicit manual-review warning
+        self.assertTrue(
+            any(
+                "immutable=True" in w and "verify manually" in w.lower()
+                for w in plan.warnings
+            )
+        )
+
+        # Duplicate subtask matching active task title is marked SKIPPED with reason + warning
+        create_task_ops = [op for op in plan.operations if op.kind is OpKind.CREATE_TASK]
+        self.assertEqual(len(create_task_ops), 2)
+        dup_op, real_op = create_task_ops
+        self.assertEqual(dup_op.status, OpStatus.SKIPPED)
+        self.assertIn("TASK-001", dup_op.reason)
+        self.assertTrue(any("TASK-001" in w and "duplicates" in w.lower() for w in plan.warnings))
+        self.assertEqual(real_op.status, OpStatus.READY)
+        self.assertEqual(real_op.target_id, "TASK-002")
+
+        summary = ingestor.apply_plan(plan)
+        self.assertEqual(summary.tasks_created, 1)
+        self.assertEqual(len(summary.skipped_ops), 1)
+        tasks = self.store.list_tasks()
+        self.assertEqual([t.id for t in tasks], ["TASK-001", "TASK-002"])
+        self.assertEqual(tasks[1].title, "Add token revocation list")
+
 
 if __name__ == "__main__":
     unittest.main()

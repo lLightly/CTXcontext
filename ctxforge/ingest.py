@@ -221,18 +221,79 @@ def _excerpt(text: str, limit: int = 240) -> str:
     return compact[: limit - 3].rstrip() + "..."
 
 
+_DELTA_PROTOCOL_KEYS: frozenset[str] = frozenset(
+    {
+        "task_id",
+        "task_status",
+        "decisions_added",
+        "decisions_superseded",
+        "new_subtasks",
+        "next_anchor",
+    }
+)
+_BOOTSTRAP_PROTOCOL_KEYS: frozenset[str] = frozenset({"project", "cards", "tasks"})
+_JSON_FENCE_LANGS: frozenset[str] = frozenset({"", "json", "jsonc", "json5"})
+_MULTILINE_FENCE_RE = re.compile(
+    r"(?:^|\n)[ \t]*```([A-Za-z0-9_+-]*)[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*(?=\r?\n|$)"
+)
+_INLINE_FENCE_RE = re.compile(
+    r"```([A-Za-z0-9_+-]*)[ \t]*(\{[^\n]*?\})[ \t]*```"
+)
+
+
+def _iter_fenced_blocks_reversed(text: str) -> list[tuple[str, str]]:
+    """Return `(lang, body)` for markdown fenced blocks ordered from last to first."""
+    spans: list[tuple[int, int, str, str]] = []
+    for match in _MULTILINE_FENCE_RE.finditer(text):
+        spans.append((match.start(), match.end(), match.group(1), match.group(2)))
+    for match in _INLINE_FENCE_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if any(s <= start and end <= e for s, e, _, _ in spans):
+            continue
+        spans.append((start, end, match.group(1), match.group(2)))
+    spans.sort(key=lambda item: item[0], reverse=True)
+    return [(lang, body) for _, _, lang, body in spans]
+
+
+def _extract_json_from_fences(text: str, tag: str) -> dict[str, Any] | None:
+    expected_keys = (
+        _BOOTSTRAP_PROTOCOL_KEYS
+        if tag.strip().lower() == "ctx_bootstrap"
+        else _DELTA_PROTOCOL_KEYS
+    )
+    fallback_dict: dict[str, Any] | None = None
+    for raw_lang, raw_body in _iter_fenced_blocks_reversed(text):
+        if raw_lang.strip().lower() not in _JSON_FENCE_LANGS:
+            continue
+        cleaned_body = _strip_trailing_commas(raw_body.strip())
+        if not cleaned_body:
+            continue
+        try:
+            parsed = json.loads(cleaned_body)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        if any(key in parsed for key in expected_keys):
+            return parsed
+        if fallback_dict is None:
+            fallback_dict = parsed
+    return fallback_dict
+
+
 def extract_tagged_json(raw_text: str, tag: str = "ctx_delta") -> dict[str, Any]:
     """Extract and tolerantly parse a JSON object from `<tag>...</tag>` or raw JSON.
 
     Handles surrounding markdown prose/code, takes the last `<tag>...</tag>` block
-    if repeated, strips inner markdown code fences, and removes trailing commas
-    before `}` / `]` outside string literals.
+    if repeated, strips inner markdown code fences, scans fenced JSON blocks from
+    back to front when tags are absent, and removes trailing commas before `}` / `]`
+    outside string literals.
     """
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise DeltaParseError(f"Empty input while extracting <{tag}> JSON.")
 
     pattern = re.compile(
-        rf"<{re.escape(tag)}\b[^>]*>([\s\S]*?)</{re.escape(tag)}>",
+        rf"<{re.escape(tag)}\b[^>]*>((?:(?!<{re.escape(tag)}\b)[\s\S])*?)</{re.escape(tag)}>",
         re.IGNORECASE,
     )
     matches = list(pattern.finditer(raw_text))
@@ -240,13 +301,16 @@ def extract_tagged_json(raw_text: str, tag: str = "ctx_delta") -> dict[str, Any]
     if matches:
         candidate = matches[-1].group(1)
     else:
-        # Check for unclosed opening tag before falling back to raw JSON.
+        # Check for unclosed opening tag before falling back to fenced/raw JSON.
         open_match = re.search(
             rf"<{re.escape(tag)}\b[^>]*>([\s\S]*)$",
             raw_text,
             re.IGNORECASE,
         )
         candidate = open_match.group(1) if open_match else raw_text
+        fenced_dict = _extract_json_from_fences(candidate, tag=tag)
+        if fenced_dict is not None:
+            return fenced_dict
 
     cleaned = _strip_markdown_fences(candidate)
     cleaned = _strip_trailing_commas(cleaned)
@@ -309,6 +373,10 @@ def _parse_task_status(raw_status: Any) -> TaskStatus:
         return TaskStatus(norm)
     except ValueError as exc:
         raise DeltaParseError(f"Unsupported task status '{raw_status}'.") from exc
+
+
+def _normalize_task_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title).strip().casefold()
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -489,10 +557,15 @@ class DeltaIngestor:
             else ""
         )
 
+        active_task: TaskNode | None = (
+            self._store.get_task(task_id)
+            if (task_id is not None and self._store.is_initialized())
+            else None
+        )
+
         if task_id is not None and isinstance(raw_task_status, str) and raw_task_status.strip():
             new_status = _parse_task_status(raw_task_status)
-            existing_task = self._store.get_task(task_id)
-            if existing_task is None:
+            if active_task is None:
                 warnings.append(f"Task '{task_id}' referenced in delta does not exist.")
                 operations.append(
                     ChangeOp(
@@ -509,11 +582,11 @@ class DeltaIngestor:
                     ChangeOp(
                         kind=OpKind.UPDATE_TASK,
                         target_id=task_id,
-                        summary=f"{existing_task.status.value} -> {new_status.value}",
+                        summary=f"{active_task.status.value} -> {new_status.value}",
                         payload={
                             "task_id": task_id,
                             "status": new_status.value,
-                            "next_step_hint": next_anchor or existing_task.next_step_hint,
+                            "next_step_hint": next_anchor or active_task.next_step_hint,
                         },
                     )
                 )
@@ -548,17 +621,23 @@ class DeltaIngestor:
                 index=index,
                 warnings=warnings,
             )
+            is_immutable = bool(item.get("immutable", False))
             card = KnowledgeCard(
                 id=card_id,
                 kind=kind,
                 title=title,
                 statement=statement,
                 rationale=rationale,
-                immutable=bool(item.get("immutable", False)),
+                immutable=is_immutable,
                 always_include=bool(item.get("always_include", False)),
                 tags=tags,
                 anchors=anchors,
             )
+            if is_immutable:
+                warnings.append(
+                    f"Card '{card_id}' ('{title}') sets immutable=True via <ctx_delta>; "
+                    "please verify manually before confirming."
+                )
             operations.append(
                 ChangeOp(
                     kind=OpKind.CREATE_CARD,
@@ -682,6 +761,12 @@ class DeltaIngestor:
                 )
                 continue
 
+            if new_card.immutable:
+                warnings.append(
+                    f"Replacement card '{new_id}' ('{rep_title}') sets immutable=True via <ctx_delta>; "
+                    "please verify manually before confirming."
+                )
+
             operations.append(
                 ChangeOp(
                     kind=OpKind.SUPERSEDE_CARD,
@@ -700,6 +785,10 @@ class DeltaIngestor:
         if not isinstance(raw_subtasks, list):
             raise DeltaParseError("'new_subtasks' must be a list.")
 
+        active_title_norm = (
+            _normalize_task_title(active_task.title) if active_task is not None else None
+        )
+
         for idx, item in enumerate(raw_subtasks):
             if not isinstance(item, Mapping):
                 warnings.append(f"new_subtasks[{idx}]: expected object, skipped.")
@@ -707,6 +796,23 @@ class DeltaIngestor:
             title = str(item.get("title", "")).strip()
             if not title:
                 warnings.append(f"new_subtasks[{idx}]: missing title, skipped.")
+                continue
+            if active_title_norm is not None and _normalize_task_title(title) == active_title_norm:
+                assert active_task is not None
+                reason = f"Duplicate of active task '{active_task.id}'"
+                warnings.append(
+                    f"Skipped new_subtasks[{idx}] ('{title}'): duplicates active task '{active_task.id}'."
+                )
+                operations.append(
+                    ChangeOp(
+                        kind=OpKind.CREATE_TASK,
+                        target_id=title,
+                        summary=title,
+                        payload={"title": title},
+                        status=OpStatus.SKIPPED,
+                        reason=reason,
+                    )
+                )
                 continue
             description = str(item.get("description", title)).strip()
             new_task_id = allocator.next_task_id()

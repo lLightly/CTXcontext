@@ -1,1 +1,24 @@
-"__pycache__/"  
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Сборка и тесты
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+
+# Секреты и IDE
+.env
+.vscode/
+.idea/
+
+# AI-агенты
+.agent/
+.agents/
+.cursor/
+.claude/
+.windsurf/
+.cline/
