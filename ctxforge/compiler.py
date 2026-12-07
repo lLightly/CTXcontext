@@ -10,7 +10,7 @@ import re
 import subprocess
 from typing import Any, Mapping, Sequence
 
-from .indexer import FileRecord, RepoIndex, RepoIndexer
+from .indexer import FileRecord, RepoIndex, RepoIndexer, _is_test_or_entrypoint_bridge
 from .models import (
     CardKind,
     CardStatus,
@@ -147,14 +147,43 @@ _GENERIC_ANCHOR_STEMS: frozenset[str] = frozenset(
 )
 
 _CTX_PROTOCOL_TEXT = """<ctx_protocol>
-Rules:
-1. Obey <project_invariants>; never suggest <rejected_approaches>.
-2. Flag any invariant conflict or architectural shift before coding.
-3. End your response with <ctx_delta> JSON (omit empty arrays):
+Response steps:
+- Step 1 (Main Response): Provide your complete technical answer / concrete code changes FIRST. Obey <project_invariants>, avoid <rejected_approaches>, and flag any invariant conflict before coding.
+- Step 2 (Footer): Only AFTER Step 1 is complete, append a compact <ctx_delta> JSON block at the very end.
+- Leave `decisions_added` and `new_subtasks` empty (`[]`) or omitted unless a genuinely new architectural decision or new follow-up subtask emerged. NEVER duplicate the current active task in `new_subtasks`. (If non-empty: card keys `kind,title,statement,rationale,tags,anchors`; subtask keys `title,description,anchors`.)
 <ctx_delta>
-{"task_id":"...","task_status":"in_progress|done|blocked","decisions_added":[{"kind":"ADR|INV|PITFALL","title":"...","statement":"...","rationale":"...","tags":[],"anchors":["file.py"]}],"decisions_superseded":[{"old_id":"ADR-...","replacement":{...}}],"new_subtasks":[{"title":"...","description":"...","anchors":["..."]}],"next_anchor":"next step"}
+{"task_id":"...","task_status":"in_progress|done|blocked","decisions_added":[],"decisions_superseded":[],"new_subtasks":[],"next_anchor":"next step"}
 </ctx_delta>
 </ctx_protocol>"""
+
+VALID_COMPILE_MODES: frozenset[str] = frozenset({"implement", "review", "ask"})
+
+_MAX_RELEVANT_SESSIONS = 3
+_MAX_FALLBACK_SESSIONS = 1
+
+_SESSION_GENERIC_TOKENS: frozenset[str] = frozenset(
+    {
+        "add",
+        "check",
+        "code",
+        "create",
+        "file",
+        "files",
+        "fix",
+        "flow",
+        "implement",
+        "make",
+        "module",
+        "modules",
+        "run",
+        "support",
+        "task",
+        "test",
+        "tests",
+        "update",
+        "use",
+    }
+)
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -341,12 +370,17 @@ class CompileRequest:
     token_budget: int = 8000
     include_protocol: bool = True
     extra_instruction: str = ""
+    mode: str = "implement"
 
     def __post_init__(self) -> None:
         if isinstance(self.token_budget, bool) or not isinstance(self.token_budget, int):
             raise ValueError("CompileRequest.token_budget must be an integer.")
         if self.token_budget <= 0:
             raise ValueError("CompileRequest.token_budget must be positive.")
+        if not isinstance(self.mode, str) or self.mode not in VALID_COMPILE_MODES:
+            raise ValueError(
+                f"CompileRequest.mode must be one of {sorted(VALID_COMPILE_MODES)}, got {self.mode!r}."
+            )
 
 
 @dataclass(slots=True)
@@ -408,10 +442,12 @@ def _load_project_compat(store: Any) -> ProjectMeta:
     return store.load_project()
 
 
-def _list_sessions_compat(store: Any, limit: int = 3) -> list[SessionLogEntry]:
+def _list_sessions_compat(
+    store: Any, limit: int | None = 3
+) -> list[SessionLogEntry]:
     if hasattr(store, "list_sessions"):
         return store.list_sessions(limit=limit)
-    return store.load_recent_sessions(limit=limit)
+    return store.load_recent_sessions(limit=50 if limit is None else limit)
 
 
 def _get_task_with_deps_compat(
@@ -526,6 +562,30 @@ def _format_project_overview(project: ProjectMeta) -> str:
     return "\n".join(lines)
 
 
+def _has_explicit_objective_override(extra_instruction: str) -> bool:
+    if not extra_instruction or not extra_instruction.strip():
+        return False
+    return bool(re.search(r"(?im)^(?:objective|task objective)\s*:", extra_instruction.strip()))
+
+
+def _mode_objective_line(request: CompileRequest) -> str:
+    suffix = " first, before appending <ctx_delta>." if request.include_protocol else "."
+    if request.mode == "review":
+        return (
+            "Objective: Audit the relevant code for defects, edge cases, and invariant/pitfall "
+            f"violations citing exact file paths and symbols{suffix}"
+        )
+    if request.mode == "ask":
+        return (
+            "Objective: Answer the architectural/codebase question clearly citing exact "
+            f"file paths and symbols{suffix}"
+        )
+    return (
+        "Objective: Provide the concrete implementation/code changes citing exact "
+        f"file paths and symbols{suffix}"
+    )
+
+
 def _format_active_task_section(
     request: CompileRequest,
     target_task: TaskNode | None,
@@ -562,6 +622,8 @@ def _format_active_task_section(
         lines.append(f"Extra instruction: {request.extra_instruction.strip()}")
     if target_task is None and not (request.query and request.query.strip()):
         lines.append("Mode: General repository briefing (no specific task selected).")
+    if not _has_explicit_objective_override(request.extra_instruction):
+        lines.append(_mode_objective_line(request))
     lines.append("</active_task>")
     return "\n".join(lines)
 
@@ -607,6 +669,110 @@ def _format_tier3_tree(tier3_paths: list[str]) -> str:
         lines.append(f"- {folder_label}: {', '.join(names)}")
     lines.append("</project_tree_tier3>")
     return "\n".join(lines)
+
+
+def _select_relevant_sessions(
+    store: Any,
+    request: CompileRequest,
+    target_task: TaskNode | None,
+    dep_tasks: list[TaskNode],
+    tier1_files: list[str],
+    tier2_set: set[str],
+    active_cards: list[KnowledgeCard],
+) -> list[SessionLogEntry]:
+    """Rank and filter session handoffs by task/file/tag relevance, else keep at most 1 latest."""
+    all_sessions = _list_sessions_compat(store, limit=None)
+    if not all_sessions:
+        return []
+
+    has_query = bool(request.query and request.query.strip())
+    direct_files = set(tier1_files)
+    if target_task is None and not has_query and not direct_files:
+        return list(all_sessions[-_MAX_RELEVANT_SESSIONS:])
+
+    non_test_tier2 = {
+        path for path in tier2_set if not _is_test_or_entrypoint_bridge(path)
+    }
+    scoped_files = direct_files | non_test_tier2
+    dep_task_ids = {dep.id for dep in dep_tasks}
+    related_card_ids = (
+        set(target_task.related_cards) if target_task is not None else set()
+    )
+
+    relevance_terms: set[str] = set()
+    for card in active_cards:
+        card_anchors = {_normalize_rel_path(a.file_path) for a in card.anchors}
+        if (card_anchors & direct_files) or (
+            card.id in related_card_ids
+            and not (card.always_include and not card.anchors)
+        ):
+            for tag in card.tags:
+                relevance_terms.update(BM25Scorer.tokenize(tag))
+
+    for rel_path in direct_files:
+        stem = PurePosixPath(rel_path).stem.lower()
+        if stem and stem not in _GENERIC_ANCHOR_STEMS and len(stem) >= 3:
+            relevance_terms.update(BM25Scorer.tokenize(stem))
+
+    if target_task is not None:
+        for anchor in target_task.anchors:
+            if anchor.symbol:
+                relevance_terms.update(BM25Scorer.tokenize(anchor.symbol))
+
+    if has_query and request.query is not None:
+        for tok in BM25Scorer.tokenize(request.query):
+            if tok not in _SESSION_GENERIC_TOKENS and len(tok) >= 3:
+                relevance_terms.add(tok)
+
+    tasks_by_id: dict[str, TaskNode] = {}
+    if hasattr(store, "list_tasks"):
+        try:
+            tasks_by_id = {task.id: task for task in store.list_tasks()}
+        except Exception:
+            tasks_by_id = {}
+
+    scored: list[tuple[tuple[int, int, int, int, int, int], SessionLogEntry]] = []
+    for idx, ses in enumerate(all_sessions):
+        exact_task = (
+            1 if (request.task_id is not None and ses.task_id == request.task_id) else 0
+        )
+        dep_hit = 1 if (ses.task_id is not None and ses.task_id in dep_task_ids) else 0
+
+        ses_text = f"{ses.summary}\n{ses.next_anchor}".replace("\\", "/").lower()
+        ses_files: set[str] = {
+            rel_path for rel_path in scoped_files if rel_path.lower() in ses_text
+        }
+
+        raw_extra_files = getattr(ses, "files", None)
+        if isinstance(raw_extra_files, (list, tuple, set)):
+            for fp in raw_extra_files:
+                if isinstance(fp, str) and fp.strip():
+                    ses_files.add(_normalize_rel_path(fp))
+
+        if ses.task_id and ses.task_id in tasks_by_id:
+            for anchor in tasks_by_id[ses.task_id].anchors:
+                ses_files.add(_normalize_rel_path(anchor.file_path))
+
+        direct_hits = len(ses_files & direct_files)
+        scoped_hits = len(ses_files & scoped_files)
+
+        ses_tokens = set(BM25Scorer.tokenize(f"{ses.summary} {ses.next_anchor}"))
+        raw_extra_tags = getattr(ses, "tags", None)
+        if isinstance(raw_extra_tags, (list, tuple, set)):
+            for tag in raw_extra_tags:
+                if isinstance(tag, str) and tag.strip():
+                    ses_tokens.update(BM25Scorer.tokenize(tag))
+        tag_hits = len(ses_tokens & relevance_terms)
+
+        if exact_task or direct_hits or scoped_hits or dep_hit or tag_hits:
+            rank_key = (exact_task, direct_hits, scoped_hits, dep_hit, tag_hits, idx)
+            scored.append((rank_key, ses))
+
+    if scored:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [ses for _, ses in scored[:_MAX_RELEVANT_SESSIONS]]
+
+    return list(all_sessions[-_MAX_FALLBACK_SESSIONS:])
 
 
 # ----------------------------------------------------------------------
@@ -813,7 +979,15 @@ class ContextCompiler:
         # --------------------------------------------------------------
         # 6. Recent Sessions & Git Continuity
         # --------------------------------------------------------------
-        recent_sessions = _list_sessions_compat(self._store, limit=3)
+        recent_sessions = _select_relevant_sessions(
+            store=self._store,
+            request=request,
+            target_task=target_task,
+            dep_tasks=dep_tasks,
+            tier1_files=tier1_files,
+            tier2_set=tier2_set,
+            active_cards=active_cards,
+        )
         git_continuity = _collect_git_continuity(self._store.root)
 
         # --------------------------------------------------------------
@@ -1254,6 +1428,11 @@ class ContextCompiler:
         else:
             savings_percent = 0.0
 
+        section_tokens: dict[str, int] = {
+            key: estimate_tokens(sections_map[key]) if sections_map[key] else 0
+            for key in layout_order
+        }
+
         stats: dict[str, Any] = {
             "token_budget": budget,
             "capsule_tokens": capsule_tokens,
@@ -1270,6 +1449,7 @@ class ContextCompiler:
             "sessions_included": sessions_included,
             "git_included": git_included,
             "protocol_included": protocol_included,
+            "section_tokens": section_tokens,
             "dropped": list(dict.fromkeys(dropped)),
             "warnings": warnings,
         }

@@ -394,7 +394,8 @@ class TestClipboardAndOptionalAdapters(unittest.TestCase):
 
     def test_gemini_adapter_requires_key_and_handles_429(self) -> None:
         adapter = GeminiFreeAdapter(model="gemini-2.5-flash")
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ):
+            os.environ.pop("GEMINI_API_KEY", None)
             with self.assertRaises(MissingApiKeyError):
                 adapter.complete("hello")
 
@@ -408,7 +409,7 @@ class TestClipboardAndOptionalAdapters(unittest.TestCase):
         )
         try:
             with (
-                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+                patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
                 patch("urllib.request.urlopen", side_effect=http_429),
             ):
                 with self.assertRaises(RateLimitError) as ctx:
@@ -433,7 +434,7 @@ class TestClipboardAndOptionalAdapters(unittest.TestCase):
         mock_cm.__enter__.return_value = mock_resp
         mock_cm.__exit__.return_value = False
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=True),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
             patch("urllib.request.urlopen", return_value=mock_cm),
         ):
             result = auto_extract_delta_from_raw_chat(

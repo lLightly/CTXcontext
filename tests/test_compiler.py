@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
 import tempfile
 import unittest
 
-from ctxforge.compiler import BM25Scorer, CompileRequest, ContextCompiler
+from ctxforge.compiler import (
+    BM25Scorer,
+    CompileRequest,
+    ContextCompiler,
+    _CTX_PROTOCOL_TEXT,
+)
+from ctxforge.ingest import extract_tagged_json
 from ctxforge.models import (
     Anchor,
     CardKind,
@@ -579,6 +586,151 @@ class NotificationDispatcher:
         self.assertFalse(result.stats["protocol_included"])
         # Superseded ADR-001 still never leaks
         self.assertNotIn("ADR-001", result.capsule_text)
+
+    def test_compile_request_mode_directives_protocol_json_and_section_tokens(self) -> None:
+        with self.assertRaises(ValueError):
+            CompileRequest(mode="invalid_mode")
+
+        # _CTX_PROTOCOL_TEXT must contain valid <ctx_delta> JSON and Step 1 / Step 2 guidance
+        self.assertIn("Step 1", _CTX_PROTOCOL_TEXT)
+        self.assertIn("Step 2", _CTX_PROTOCOL_TEXT)
+        self.assertNotIn('"replacement":{...}', _CTX_PROTOCOL_TEXT)
+        parsed_proto = extract_tagged_json(_CTX_PROTOCOL_TEXT, tag="ctx_delta")
+        self.assertEqual(parsed_proto["decisions_added"], [])
+        self.assertEqual(parsed_proto["decisions_superseded"], [])
+        self.assertEqual(parsed_proto["new_subtasks"], [])
+        self.assertTrue(_CTX_PROTOCOL_TEXT.rstrip().endswith("</ctx_protocol>"))
+
+        compiler = ContextCompiler(self.store)
+
+        impl_res = compiler.compile(CompileRequest(task_id="TASK-002", mode="implement"))
+        impl_task = _extract_tag(impl_res.capsule_text, "active_task")
+        self.assertIn(
+            "Objective: Provide the concrete implementation/code changes citing exact file paths and symbols first, before appending <ctx_delta>.",
+            impl_task,
+        )
+
+        # Verify section_tokens breakdown covers all 10 sections accurately
+        expected_sections = {
+            "overview",
+            "invariants",
+            "pitfalls",
+            "task",
+            "adrs",
+            "continuity",
+            "tier1",
+            "tier2",
+            "tier3",
+            "protocol",
+        }
+        sec_tokens = impl_res.stats["section_tokens"]
+        self.assertEqual(set(sec_tokens.keys()), expected_sections)
+        self.assertGreater(sec_tokens["task"], 0)
+        self.assertGreater(sec_tokens["protocol"], 0)
+        self.assertGreater(sec_tokens["tier1"], 0)
+
+        review_res = compiler.compile(CompileRequest(task_id="TASK-002", mode="review"))
+        review_task = _extract_tag(review_res.capsule_text, "active_task")
+        self.assertIn("Audit the relevant code", review_task)
+
+        ask_res = compiler.compile(
+            CompileRequest(task_id="TASK-002", mode="ask", include_protocol=False)
+        )
+        ask_task = _extract_tag(ask_res.capsule_text, "active_task")
+        self.assertIn("Answer the architectural/codebase question", ask_task)
+        self.assertNotIn("<ctx_delta>", ask_task)
+        self.assertEqual(ask_res.stats["section_tokens"]["protocol"], 0)
+
+        # Explicit Objective override in extra_instruction suppresses default Objective
+        override_res = compiler.compile(
+            CompileRequest(
+                task_id="TASK-002",
+                mode="implement",
+                extra_instruction="Objective: Produce only a checklist of risks.",
+            )
+        )
+        override_task = _extract_tag(override_res.capsule_text, "active_task")
+        self.assertNotIn("Provide the concrete implementation/code changes", override_task)
+        self.assertIn("Objective: Produce only a checklist of risks.", override_task)
+
+    def test_continuity_filters_unrelated_sessions_and_ranks_relevant_first(self) -> None:
+        self.store.add_task(
+            TaskNode(
+                id="TASK-003",
+                title="Add tax rounding in billing",
+                description="Update InvoiceCalculator.calculate_total in app/billing.py.",
+                status=TaskStatus.IN_PROGRESS,
+                priority=1,
+                anchors=[Anchor(file_path="app/billing.py", symbol="InvoiceCalculator")],
+                related_cards=["ADR-003"],
+            )
+        )
+        # Add two more auth sessions so there are 3 auth sessions and 0 billing sessions
+        self.store.append_session(
+            SessionLogEntry(
+                session_id="SES-002",
+                task_id="TASK-002",
+                summary="Hardened JWT login checks in app/auth.py.",
+                next_anchor="Review verify_session edge cases",
+            )
+        )
+        self.store.append_session(
+            SessionLogEntry(
+                session_id="SES-003",
+                task_id="TASK-002",
+                summary="Updated password validation in app/auth.py.",
+                next_anchor="Add AuthService tests",
+            )
+        )
+
+        compiler = ContextCompiler(self.store)
+        # No billing-relevant session exists -> keep at most 1 most recent general session
+        fallback_res = compiler.compile(CompileRequest(task_id="TASK-003", token_budget=6000))
+        cont_fallback = _extract_tag(fallback_res.capsule_text, "continuity_context")
+        self.assertEqual(fallback_res.stats["sessions_included"], 1)
+        self.assertIn("SES-003", cont_fallback)
+        self.assertNotIn("SES-001", cont_fallback)
+        self.assertNotIn("SES-002", cont_fallback)
+
+        # Now add an older file/tag-overlapping session and an exact task_id session
+        self.store.append_session(
+            SessionLogEntry(
+                session_id="SES-004",
+                task_id=None,
+                summary="Adjusted integer cents rounding for billing invoices.",
+                next_anchor="Inspect app/billing.py subtotal math",
+            )
+        )
+        self.store.append_session(
+            SessionLogEntry(
+                session_id="SES-005",
+                task_id="TASK-003",
+                summary="Started tax_bps discount update.",
+                next_anchor="Finish InvoiceCalculator.calculate_total",
+            )
+        )
+        # Plus a newer unrelated auth session after SES-005
+        self.store.append_session(
+            SessionLogEntry(
+                session_id="SES-006",
+                task_id="TASK-002",
+                summary="Rotated JWT signing keys in app/auth.py.",
+                next_anchor="Update AuthService docs",
+            )
+        )
+
+        ranked_res = compiler.compile(CompileRequest(task_id="TASK-003", token_budget=6000))
+        cont_ranked = _extract_tag(ranked_res.capsule_text, "continuity_context")
+        self.assertEqual(ranked_res.stats["sessions_included"], 2)
+        self.assertIn("SES-005", cont_ranked)
+        self.assertIn("SES-004", cont_ranked)
+        # Exact task_id match (SES-005) appears before file/tag overlap (SES-004)
+        self.assertLess(cont_ranked.index("SES-005"), cont_ranked.index("SES-004"))
+        # Unrelated auth sessions are filtered out completely
+        self.assertNotIn("SES-001", cont_ranked)
+        self.assertNotIn("SES-002", cont_ranked)
+        self.assertNotIn("SES-003", cont_ranked)
+        self.assertNotIn("SES-006", cont_ranked)
 
 
 if __name__ == "__main__":
